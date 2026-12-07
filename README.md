@@ -8,7 +8,9 @@ Built with **Kafka (Redpanda) · Flink SQL · Feast · Redis · FastAPI · River
 
 ![Live dashboard: KPI tiles and charts of model AUC, precision and recall improving as the model learns](docs/dashboard-1.png)
 
-*Live dashboard (a later run, continuing from the saved model): KPI tiles, model quality as it learns, and fraud rate over time.*
+![Dashboard: outcomes of the last 500 scored transactions, latest alerts marked real fraud or false alarm, and the most active risky users from Feast](docs/dashboard-2.png)
+
+*The live Streamlit dashboard (a later run, continuing from the saved model). Top: KPI tiles, model quality as it learns, fraud rate over time. Bottom: caught / missed / false alarms for the last 500 transactions, the latest alerts with their fraud scores, and the riskiest users read live from Feast.*
 
 | Result | Value |
 |---|---|
@@ -242,9 +244,7 @@ A Streamlit page that refreshes every 5 seconds:
 - the latest alerts, each marked as real fraud or a false alarm
 - the most active risky users right now, read live from Feast
 
-![Dashboard: outcomes of the last 500 scored transactions, latest alerts marked real fraud or false alarm, and the most active risky users from Feast](docs/dashboard-2.png)
-
-*Lower half of the dashboard: caught / missed / false alarms, the latest alerts with their fraud scores, and the riskiest users read live from Feast.*
+Screenshots of both halves are at the [top of this README](#fraudstream-real-time-fraud-detection-with-streaming-features-and-continuous-learning).
 
 ---
 
