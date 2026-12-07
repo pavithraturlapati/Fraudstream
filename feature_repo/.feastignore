@@ -1,0 +1,4 @@
+# feast apply imports every .py file here; skip the helper scripts
+push_sink.py
+read_features.py
+make_seed.py

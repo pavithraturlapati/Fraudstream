@@ -1,0 +1,10 @@
+# Feast config: where feature definitions live and where features are stored.
+project: fraudstream
+provider: local
+registry: data/registry.db          # catalog of feature definitions (a small local file)
+online_store:
+  type: redis                        # low-latency store the API reads at prediction time
+  connection_string: localhost:6379
+offline_store:
+  type: file                         # historical store for training (parquet files)
+entity_key_serialization_version: 3

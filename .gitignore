@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+models/
+feature_repo/data/
+*.tmp
