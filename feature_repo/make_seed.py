@@ -1,10 +1,11 @@
-"""Create an empty-but-typed parquet file so Feast knows the batch source's columns.
+"""Write a one-row parquet file that gives the Feast batch source its schema.
 
-Run once from the feature_repo folder:  python make_seed.py
+Usage (from feature_repo/, once before `feast apply`):  python make_seed.py
 """
 from pathlib import Path
 
 import pandas as pd
+
 
 def main():
     Path("data").mkdir(exist_ok=True)

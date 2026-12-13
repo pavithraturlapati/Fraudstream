@@ -1,6 +1,6 @@
-"""Feature definitions: WHAT features exist, WHO they describe, WHERE they come from.
+"""Feast definitions for the per-user streaming features.
 
-`feast apply` reads this file and registers everything in the registry.
+Registered with `feast apply`.
 """
 from datetime import timedelta
 
@@ -8,7 +8,7 @@ from feast import Entity, FeatureView, Field, FileSource, PushSource
 from feast.types import Float64, Int64
 from feast.value_type import ValueType
 
-# The "who": every feature row belongs to one user.
+# Every feature row is keyed by user_id.
 user = Entity(
     name="user",
     join_keys=["user_id"],
@@ -16,24 +16,24 @@ user = Entity(
     description="A card holder",
 )
 
-# Historical copy of the features (used later for training / backfills).
+# Offline copy, required by Feast as the push source's batch source.
 batch_source = FileSource(
     name="user_features_batch",
     path="data/user_features_seed.parquet",
     timestamp_field="event_time",
 )
 
-# The "where": our Kafka->Feast sink PUSHES fresh rows here in real time.
+# Rows are pushed by push_sink.py as Flink emits them.
 push_source = PushSource(
     name="user_features_push",
     batch_source=batch_source,
 )
 
-# The "what": the 5 features Flink computes.
+# The five features produced by flink/sql/features.sql.
 user_features_5m = FeatureView(
     name="user_features_5m",
     entities=[user],
-    ttl=timedelta(minutes=10),   # older than 10 min = stale, served as null
+    ttl=timedelta(minutes=10),   # rows older than this are served as null
     schema=[
         Field(name="txn_count_5m", dtype=Int64),
         Field(name="amount_sum_5m", dtype=Float64),

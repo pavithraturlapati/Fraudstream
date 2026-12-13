@@ -1,11 +1,12 @@
-"""Look up live features for a few users - exactly what the API will do in step 4.
+"""Online feature lookup from the command line (the same call the API makes).
 
-Run from the feature_repo folder:  python read_features.py 233 17 42
+Usage (from feature_repo/):  python read_features.py 233 17 42
 """
 import sys
 import time
 
 from feast import FeatureStore
+
 
 def main():
     store = FeatureStore(repo_path=".")

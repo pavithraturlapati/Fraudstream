@@ -1,13 +1,12 @@
--- Step 2: real-time features per user, computed by Flink SQL.
--- For EVERY incoming transaction, look back 5 minutes at that same user's
--- transactions and compute behaviour features. Results go to Kafka topic
--- "user_features", which Feast picks up in step 3.
+-- Per-user behavioural features over a 5-minute event-time window.
+-- Emits one row per transaction to the "user_features" topic, which the
+-- Feast push sink loads into the online store.
 
 SET 'pipeline.name' = 'user-features-5m';
--- If a Kafka partition gets no data for 10 s, don't let it hold back event time.
+-- Idle partitions must not stall the watermark.
 SET 'table.exec.source.idle-timeout' = '10 s';
 
--- 1) SOURCE: a table that is really the "transactions" Kafka topic.
+-- Source: the transactions topic.
 CREATE TABLE transactions (
   txn_id            STRING,
   user_id           INT,
@@ -15,7 +14,7 @@ CREATE TABLE transactions (
   merchant_category STRING,
   country           STRING,
   event_time        TIMESTAMP(3),
-  -- Watermark: "events can arrive up to 5 s out of order; after that, move on."
+  -- Tolerate up to 5 s of out-of-order arrival.
   WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND
 ) WITH (
   'connector' = 'kafka',
@@ -27,7 +26,7 @@ CREATE TABLE transactions (
   'json.ignore-parse-errors' = 'true'
 );
 
--- 2) SINK: a table that is really the "user_features" Kafka topic.
+-- Sink: the user_features topic, keyed by user_id.
 CREATE TABLE user_features (
   user_id                 INT,
   txn_id                  STRING,
@@ -48,7 +47,7 @@ CREATE TABLE user_features (
   'value.fields-include' = 'ALL'
 );
 
--- 3) THE JOB: runs forever, one output row per input transaction.
+-- Continuous query: one output row per input transaction.
 INSERT INTO user_features
 SELECT
   user_id,
