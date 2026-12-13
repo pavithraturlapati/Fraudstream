@@ -1,11 +1,12 @@
-"""Live dashboard: is the fraud model working, and what is it catching right now?
+"""Live monitoring dashboard for the fraud model.
 
 Reads what the trainer writes (models/metrics.jsonl, models/recent_scores.json)
 and the live features in Feast. Refreshes itself every 5 seconds.
 
-Run from the dashboard folder:  streamlit run app.py
+Usage (from dashboard/):  streamlit run app.py
 """
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -14,13 +15,15 @@ import plotly.graph_objects as go
 import streamlit as st
 from feast import FeatureStore
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "api"))
+from model import DECISION_LOSS_USD, decide  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 METRICS_PATH = ROOT / "models" / "metrics.jsonl"
 RECENT_PATH = ROOT / "models" / "recent_scores.json"
 FEATURE_REPO = ROOT / "feature_repo"
-THRESHOLD = 0.5
 
-# Fixed series colours (validated colour-blind-safe set): same metric, same colour, always.
+# Fixed, colour-blind-safe series colours.
 COLORS = {"AUC": "#257de0", "Precision": "#f47230", "Recall": "#00b894"}
 
 st.set_page_config(page_title="fraudstream", page_icon="🛡️", layout="wide")
@@ -89,7 +92,7 @@ def live():
         st.info("No metrics yet. Start the trainer (python trainer.py) and wait ~1 minute.")
         return
 
-    # ---- Freshness: a monitoring screen must say when its data stopped moving ----
+    # ---- Freshness ----
     last = m.iloc[-1]
     age_s = datetime.now().timestamp() - last["ts"]
     if age_s > 60:
@@ -124,12 +127,15 @@ def live():
         width="stretch", theme="streamlit",
     )
 
-    # ---- What the model is catching ----
+    # ---- Recent decisions ----
     st.subheader("Last 500 scored transactions")
     if recent.empty:
         st.write("Waiting for scored transactions…")
     else:
-        flagged = recent["fraud_probability"] >= THRESHOLD
+        if "flagged" in recent:
+            flagged = recent["flagged"].astype(bool)
+        else:  # files written by an older trainer
+            flagged = recent.apply(lambda r: decide(r["fraud_probability"], r["amount"]), axis=1)
         fraud = recent["actually_fraud"]
         s1, s2, s3, s4 = st.columns(4)
         s1.metric("✅ Fraud caught", int((flagged & fraud).sum()))
@@ -139,7 +145,7 @@ def live():
 
         alerts = recent[flagged].iloc[::-1].head(15).copy()
         alerts["outcome"] = alerts["actually_fraud"].map({True: "✅ real fraud", False: "⚠️ false alarm"})
-        st.markdown("**Latest alerts** (score ≥ 0.5)")
+        st.markdown(f"**Latest alerts** (score × amount ≥ ${DECISION_LOSS_USD:.0f})")
         st.dataframe(
             alerts[["event_time", "user_id", "amount", "merchant_category", "country",
                     "fraud_probability", "outcome"]],
@@ -152,7 +158,7 @@ def live():
             },
         )
 
-    # ---- Riskiest users right now, straight from the Feast online store ----
+    # ---- Riskiest users, from the Feast online store ----
     st.subheader("Most active risky users right now (live from Feast)")
     feats = get_store().get_online_features(
         features=[
