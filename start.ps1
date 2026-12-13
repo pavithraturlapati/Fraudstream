@@ -1,6 +1,7 @@
-# One command to bring the whole fraudstream pipeline up.
-# Run from the streaming-ml folder:   .\start.ps1
-# (Open Docker Desktop first and wait for "Engine running".)
+# Starts the full pipeline on Windows with the Python services on the host, each in
+# its own terminal tab. For an all-Docker setup on any OS instead:
+#   docker compose --profile app up -d --build
+# Usage (from the repo root, Docker running, Python env created):  .\start.ps1
 
 $root = $PSScriptRoot
 $activate = "$HOME\venvs\fraud311\Scripts\Activate.ps1"
@@ -12,27 +13,22 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Topics already exist after the first run; this only matters on a fresh Kafka.
-docker exec redpanda rpk topic create transactions labels user_features -p 3 2>&1 | Out-Null
 
-Write-Host "2/4 Waiting for Flink to answer on port 8081..." -ForegroundColor Cyan
-$jobs = $null
+Write-Host "2/4 Waiting for Flink (the JobManager submits the feature job itself)..." -ForegroundColor Cyan
+$running = @()
 for ($i = 0; $i -lt 60; $i++) {
-    try { $jobs = Invoke-RestMethod "http://localhost:8081/jobs/overview" -TimeoutSec 2; break }
-    catch { Start-Sleep -Seconds 2 }
+    try {
+        $jobs = Invoke-RestMethod "http://localhost:8081/jobs/overview" -TimeoutSec 2
+        $running = @($jobs.jobs | Where-Object { $_.state -eq "RUNNING" })
+        if ($running.Count -gt 0) { break }
+    } catch { }
+    Start-Sleep -Seconds 2
 }
-if ($null -eq $jobs) {
-    Write-Host "Flink did not start. Check: docker compose logs jobmanager --tail 30" -ForegroundColor Red
+if ($running.Count -eq 0) {
+    Write-Host "Feature job not running after 2 minutes. Check: docker compose logs jobmanager --tail 50" -ForegroundColor Red
     exit 1
 }
-
-$running = @($jobs.jobs | Where-Object { $_.state -eq "RUNNING" })
-if ($running.Count -eq 0) {
-    Write-Host "3/4 Submitting the Flink feature job..." -ForegroundColor Cyan
-    docker exec flink-jobmanager ./bin/sql-client.sh -f /opt/sql/features.sql | Select-String "Job ID|ERROR"
-} else {
-    Write-Host "3/4 Flink feature job already running" -ForegroundColor Green
-}
+Write-Host "3/4 Flink feature job running" -ForegroundColor Green
 
 Write-Host "4/4 Opening producer, Feast sink, API, trainer and dashboard..." -ForegroundColor Cyan
 $tabs = @(
@@ -45,7 +41,7 @@ $tabs = @(
 $hasWt = [bool](Get-Command wt -ErrorAction SilentlyContinue)
 foreach ($t in $tabs) {
     $script = "& '$activate'`nSet-Location '$($t.dir)'`n$($t.cmd)"
-    # Encoded so Windows Terminal doesn't misread characters inside the command.
+    # Base64-encoded so Windows Terminal does not parse ';' inside the command.
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
     if ($hasWt) {
         wt -w 0 new-tab --title $t.title powershell -NoExit -EncodedCommand $enc

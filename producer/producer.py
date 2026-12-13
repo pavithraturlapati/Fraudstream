@@ -1,26 +1,26 @@
-"""Stream fake card transactions to Kafka, plus fraud labels that arrive later.
+"""Synthetic card-transaction stream with delayed fraud labels.
 
 Topics:
-  transactions  - one event per card transaction (what the model scores)
-  labels        - the "truth" (fraud or not) for each transaction, sent
-                  LABEL_DELAY_S seconds later, like a real chargeback feed.
-                  Step 5 uses this to keep training the model.
+  transactions  - one event per card transaction
+  labels        - ground truth for each transaction, emitted LABEL_DELAY_S
+                  seconds later to model chargeback delay
 
-Run:
-  python producer/producer.py              # send to Kafka on localhost:19092
-  python producer/producer.py --dry-run    # print to the terminal instead
+Usage (from the repo root):
+  python producer/producer.py              # produce to localhost:19092
+  python producer/producer.py --dry-run    # print events instead of producing
 """
 import argparse
 import heapq
 import json
+import os
 import random
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 N_USERS = 500
-FRAUD_USER_SHARE = 0.03      # 3% of users are compromised at any moment
-LABEL_DELAY_S = 30           # labels show up 30 s after the transaction
+FRAUD_USER_SHARE = 0.03      # initial share of compromised users
+LABEL_DELAY_S = 30           # delay between a transaction and its label
 CATEGORIES = ["grocery", "fuel", "restaurant", "online", "electronics", "travel"]
 
 
@@ -38,8 +38,7 @@ def make_users():
 def make_txn(users):
     uid = random.randint(1, N_USERS)
     u = users[uid]
-    # Cards get stolen now and then; the bank blocks them fairly quickly.
-    # These rates keep roughly 2-3% of users compromised at any moment.
+    # Compromise and recovery rates hold ~2-3% of users compromised at steady state.
     if u["compromised"]:
         if random.random() < 0.02:
             u["compromised"] = False
@@ -47,11 +46,10 @@ def make_txn(users):
         u["compromised"] = True
 
     is_fraud = u["compromised"] and random.random() < 0.6
-    # Fraud and normal behaviour deliberately OVERLAP, like real data:
-    # some fraud is tiny ("card testing"), some real customers make big purchases
-    # or travel abroad. A model that scores 100% here would be a red flag.
+    # Fraud and legitimate behaviour overlap on purpose (card-testing micro-charges,
+    # legitimate large purchases, travel) so the classes are not trivially separable.
     if is_fraud:
-        if random.random() < 0.3:   # card testing: small charges to check the card works
+        if random.random() < 0.3:   # card testing
             amount = round(random.uniform(1, 20), 2)
             category = "online"
         else:
@@ -60,7 +58,7 @@ def make_txn(users):
                 else random.choice(CATEGORIES)
         country = random.choice(["NG", "RU", "BR", "CN"]) if random.random() < 0.5 else u["home_country"]
     else:
-        if random.random() < 0.03:  # a legit big purchase (new laptop, flights)
+        if random.random() < 0.03:  # legitimate large purchase
             amount = round(random.uniform(150, 1500), 2)
             category = random.choice(["electronics", "travel", "online"])
         else:
@@ -74,7 +72,7 @@ def make_txn(users):
         "amount": amount,
         "merchant_category": category,
         "country": country,
-        "event_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        "event_time": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
     }
     label = {"txn_id": txn["txn_id"], "user_id": uid, "is_fraud": int(is_fraud)}
     return txn, label
@@ -82,7 +80,7 @@ def make_txn(users):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--bootstrap", default="localhost:19092")
+    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:19092"))
     p.add_argument("--rate", type=float, default=20, help="transactions per second")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-events", type=int, default=0, help="stop after N (0 = forever)")
@@ -96,8 +94,7 @@ def main():
     stats = {"delivered": 0, "failed": 0}
 
     def on_delivery(err, msg):
-        # Kafka confirms every message asynchronously. Without this callback,
-        # a message that never arrived (e.g. topic missing) fails silently.
+        # Delivery reports surface broker-side failures that produce() alone hides.
         if err is not None:
             stats["failed"] += 1
             if stats["failed"] <= 3:

@@ -1,19 +1,19 @@
-"""Measure warm API latency: send N requests, report p50 / p95 / p99.
+"""Latency benchmark for POST /predict: N sequential requests, reports p50 / p95 / p99.
 
-Run while the API is up:  python bench.py
-These are the numbers that go on your resume.
+Usage (from api/, with the API running):  python bench.py
 """
+import os
 import random
 import statistics
 import time
 
 import requests
 
-URL = "http://localhost:8000/predict"
+URL = os.environ.get("API_URL", "http://localhost:8000/predict")
 N = 300
 
 latencies = []
-session = requests.Session()   # reuse one connection, like a real client
+session = requests.Session()   # one keep-alive connection
 for _ in range(N):
     body = {
         "user_id": random.randint(1, 500),

@@ -1,5 +1,21 @@
-# Step 1 infra: Kafka-compatible broker (Redpanda), a web UI for it, and Redis.
-# Step 2 adds Flink. Step 4 adds the prediction API.
+# fraudstream
+#
+#   docker compose up -d                          infrastructure only (Python services on the host, e.g. start.ps1)
+#   docker compose --profile app up -d --build    everything, including the five Python services
+#
+# Infrastructure: Redpanda (Kafka API) + console, a Flink session cluster that submits
+# the feature job on start, and Redis as the Feast online store.
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/app.Dockerfile
+  image: fraudstream-app
+  profiles: ["app"]
+  restart: unless-stopped
+  environment:
+    KAFKA_BOOTSTRAP: redpanda:9092
+
 services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
@@ -16,12 +32,23 @@ services:
       - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
       - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
     ports:
-      - "19092:19092"   # Kafka from your laptop
+      - "19092:19092"   # Kafka listener for clients on the host
     healthcheck:
       test: ["CMD", "rpk", "cluster", "health"]
       interval: 5s
       timeout: 5s
       retries: 20
+
+  topics-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    container_name: topics-init
+    entrypoint: ["/bin/bash", "-c"]
+    # Existing topics are reported and left unchanged.
+    command: ["rpk topic create transactions labels user_features -p 3 -X brokers=redpanda:9092 || true"]
+    restart: "no"
+    depends_on:
+      redpanda:
+        condition: service_healthy
 
   console:
     image: docker.redpanda.com/redpandadata/console:v2.7.2
@@ -29,19 +56,19 @@ services:
     environment:
       KAFKA_BROKERS: redpanda:9092
     ports:
-      - "8080:8080"     # open http://localhost:8080 to see topics + messages
+      - "8080:8080"     # Redpanda Console
     depends_on:
       redpanda:
         condition: service_healthy
 
-  # ---- Step 2: Flink cluster (1 boss + 1 worker) ----
+  # Flink session cluster: one JobManager (submits the feature job), one TaskManager (2 slots)
   jobmanager:
     build: ./flink
     image: fraudstream-flink:1.20
     container_name: flink-jobmanager
-    command: jobmanager
+    entrypoint: ["/opt/flink/fraud/start-jobmanager.sh"]
     ports:
-      - "8081:8081"     # Flink dashboard: http://localhost:8081
+      - "8081:8081"     # Flink web UI and REST API
     volumes:
       - ./flink/sql:/opt/sql
     environment:
@@ -49,8 +76,8 @@ services:
         jobmanager.rpc.address: jobmanager
         rest.address: jobmanager
     depends_on:
-      redpanda:
-        condition: service_healthy
+      topics-init:
+        condition: service_completed_successfully
 
   taskmanager:
     build: ./flink
@@ -68,4 +95,86 @@ services:
     image: redis:7-alpine
     container_name: redis
     ports:
-      - "6379:6379"     # Feast online store (step 3)
+      - "6379:6379"     # Feast online store
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---- Python services (profile "app") ----
+
+  feast-init:
+    <<: *app
+    container_name: feast-init
+    restart: "no"
+    working_dir: /app/feature_repo
+    command: ["bash", "-c", "python make_seed.py && feast apply"]
+    volumes:
+      - feast-data:/app/feature_repo/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  producer:
+    <<: *app
+    container_name: producer
+    command: ["python", "producer/producer.py"]
+    depends_on:
+      topics-init:
+        condition: service_completed_successfully
+
+  feast-sink:
+    <<: *app
+    container_name: feast-sink
+    working_dir: /app/feature_repo
+    command: ["python", "push_sink.py"]
+    volumes:
+      - feast-data:/app/feature_repo/data
+    depends_on:
+      feast-init:
+        condition: service_completed_successfully
+      topics-init:
+        condition: service_completed_successfully
+
+  api:
+    <<: *app
+    container_name: api
+    working_dir: /app/api
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"     # POST /predict, docs at /docs
+    volumes:
+      - feast-data:/app/feature_repo/data
+      - ./models:/app/models
+    depends_on:
+      feast-init:
+        condition: service_completed_successfully
+
+  trainer:
+    <<: *app
+    container_name: trainer
+    working_dir: /app/trainer
+    command: ["python", "trainer.py"]
+    volumes:
+      - ./models:/app/models
+    depends_on:
+      topics-init:
+        condition: service_completed_successfully
+
+  dashboard:
+    <<: *app
+    container_name: dashboard
+    working_dir: /app/dashboard
+    command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.headless", "true"]
+    ports:
+      - "8501:8501"     # live dashboard
+    volumes:
+      - feast-data:/app/feature_repo/data
+      - ./models:/app/models
+    depends_on:
+      feast-init:
+        condition: service_completed_successfully
+
+volumes:
+  feast-data:

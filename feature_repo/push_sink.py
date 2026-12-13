@@ -1,10 +1,12 @@
-"""Bridge: read Flink's features from Kafka, push them into Feast's online store (Redis).
+"""Kafka -> Feast online store sink for Flink's user_features topic.
 
-Kafka "user_features"  ->  this script  ->  Feast push  ->  Redis
+Keeps the newest row per user in each 1-second batch and commits Kafka offsets
+only after the push succeeds (at-least-once).
 
-Run from the feature_repo folder:  python push_sink.py
+Usage (from feature_repo/):  python push_sink.py
 """
 import json
+import os
 import time
 
 import pandas as pd
@@ -22,10 +24,10 @@ FEATURE_COLS = [
 def main():
     store = FeatureStore(repo_path=".")
     consumer = Consumer({
-        "bootstrap.servers": "localhost:19092",
+        "bootstrap.servers": os.environ.get("KAFKA_BOOTSTRAP", "localhost:19092"),
         "group.id": "feast-push-sink",
-        "auto.offset.reset": "latest",     # start with fresh data
-        "enable.auto.commit": False,       # we commit only after a successful push
+        "auto.offset.reset": "latest",
+        "enable.auto.commit": False,       # committed manually after each push
     })
     consumer.subscribe(["user_features"])
     print("Listening on Kafka topic user_features ... Ctrl+C to stop.")
@@ -40,14 +42,14 @@ def main():
             if buffer and time.time() - last_push >= BATCH_SECONDS:
                 df = pd.DataFrame(buffer)
                 df["event_time"] = pd.to_datetime(df["event_time"], utc=True, format="ISO8601")
-                # Only the newest row per user matters for the online store.
+                # The online store only keeps the latest value per user.
                 df = df.sort_values("event_time").groupby("user_id").tail(1)
                 df = df[["user_id", "event_time", *FEATURE_COLS]]
                 df["txn_count_5m"] = df["txn_count_5m"].astype("int64")
                 df["risky_category_count_5m"] = df["risky_category_count_5m"].astype("int64")
 
                 store.push("user_features_push", df, to=PushMode.ONLINE)
-                consumer.commit(asynchronous=False)   # "processed up to here"
+                consumer.commit(asynchronous=False)
 
                 total += len(buffer)
                 print(f"pushed {len(df):>3} users ({len(buffer):>3} rows) | total rows {total}")
