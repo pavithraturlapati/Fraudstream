@@ -9,6 +9,7 @@ The model file is hot-reloaded when the trainer publishes a new version.
 
 Usage (from api/):  uvicorn app:app --port 8000   (docs at /docs)
 """
+import os
 import time
 from pathlib import Path
 
@@ -30,6 +31,7 @@ FEATURE_REPO = Path(__file__).resolve().parent.parent / "feature_repo"
 app = FastAPI(title="fraudstream", description="Real-time fraud scoring with streaming features")
 
 # Loaded once at startup; per-request work is a Redis lookup and one model call.
+os.environ.setdefault("REDIS_ADDR", "localhost:6379")
 store = FeatureStore(repo_path=str(FEATURE_REPO))
 state = {"model": load_model(), "model_mtime": MODEL_PATH.stat().st_mtime if MODEL_PATH.exists() else 0.0}
 

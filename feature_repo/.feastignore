@@ -1,4 +1,4 @@
 # Helper scripts, not feature definitions
 push_sink.py
 read_features.py
-make_seed.py
+setup_store.py

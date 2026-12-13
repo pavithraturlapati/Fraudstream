@@ -4,7 +4,7 @@ provider: local
 registry: data/registry.db          # local file registry
 online_store:
   type: redis
-  connection_string: localhost:6379
+  connection_string: ${REDIS_ADDR}   # set by setup_store.py / services, or Docker Compose
 offline_store:
   type: file
 entity_key_serialization_version: 3

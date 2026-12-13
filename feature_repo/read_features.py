@@ -2,6 +2,7 @@
 
 Usage (from feature_repo/):  python read_features.py 233 17 42
 """
+import os
 import sys
 import time
 
@@ -9,6 +10,7 @@ from feast import FeatureStore
 
 
 def main():
+    os.environ.setdefault("REDIS_ADDR", "localhost:6379")
     store = FeatureStore(repo_path=".")
     user_ids = [int(u) for u in sys.argv[1:]] or [1, 2, 3, 4, 5]
 

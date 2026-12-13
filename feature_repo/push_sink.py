@@ -22,6 +22,7 @@ FEATURE_COLS = [
 
 
 def main():
+    os.environ.setdefault("REDIS_ADDR", "localhost:6379")
     store = FeatureStore(repo_path=".")
     consumer = Consumer({
         "bootstrap.servers": os.environ.get("KAFKA_BOOTSTRAP", "localhost:19092"),

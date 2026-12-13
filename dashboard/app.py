@@ -6,6 +6,7 @@ and the live features in Feast. Refreshes itself every 5 seconds.
 Usage (from dashboard/):  streamlit run app.py
 """
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,7 @@ st.caption("Kafka → Flink SQL → Feast/Redis → online model (River). Refres
 
 @st.cache_resource
 def get_store():
+    os.environ.setdefault("REDIS_ADDR", "localhost:6379")
     return FeatureStore(repo_path=str(FEATURE_REPO))
 
 
