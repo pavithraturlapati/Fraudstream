@@ -11,7 +11,9 @@ through three scorers, under the same conditions as the live system:
 
 Live-system conditions reproduced:
   * features are computed per user over a 5-minute event-time window, including
-    the current transaction (as the Flink OVER window does)
+    the current transaction, by experiments/reference_window.py: a Python
+    re-implementation of the Flink OVER window (the ablation does not run Flink;
+    experiments/flink_parity.py checks the two produce the same features)
   * a feature row becomes visible to scoring FEATURE_LAG_S after its event time
     (Flink watermark + push-sink batch), and expires after FEATURE_TTL_S (Feast ttl)
   * labels arrive LABEL_DELAY_S after the transaction; the model only learns then
@@ -37,12 +39,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "api"))
 sys.path.insert(0, str(ROOT / "producer"))
+sys.path.insert(0, str(ROOT / "experiments"))
 from model import (  # noqa: E402
     RISKY_CATEGORIES,
     build_features,
     features_as_of,
     new_model,
 )
+from reference_window import WINDOW_S, UserWindows  # noqa: E402
 
 import producer as sim  # noqa: E402
 
@@ -50,7 +54,6 @@ SEEDS = [1, 2, 3]
 RATE = 20                    # transactions per second (producer default)
 DURATION_S = 3600            # one hour of stream per seed
 WARMUP_S = 600               # first 10 minutes excluded from evaluation
-WINDOW_S = 300               # Flink window
 FEATURE_LAG_S = 6            # watermark (5 s) + push-sink batch (1 s)
 LABEL_DELAY_S = sim.LABEL_DELAY_S
 FRAUD_WEIGHT = 10.0
@@ -96,7 +99,7 @@ def replay(seed):
     random.seed(seed)
     users = sim.make_users()
     t0 = datetime(2026, 1, 1)
-    history = defaultdict(deque)          # user -> (t, amount, category) in window
+    windows = UserWindows(WINDOW_S)
     feature_rows = defaultdict(deque)     # user -> (visible_at, row)
     models = {"txn-only": new_model(), "streaming": new_model()}
     pending = deque()                     # (learn_at, {name: x}, y)
@@ -135,19 +138,7 @@ def replay(seed):
         pending.append((t + LABEL_DELAY_S, xs, y))
 
         # Flink: update this user's window (current row included) and emit a feature row
-        h = history[u]
-        h.append((t, txn["amount"], txn["merchant_category"]))
-        while h and h[0][0] < t - WINDOW_S:
-            h.popleft()
-        amounts = [a for _, a, _ in h]
-        row = {
-            "event_time": txn["event_time"],
-            "txn_count_5m": len(h),
-            "amount_sum_5m": sum(amounts),
-            "amount_avg_5m": sum(amounts) / len(amounts),
-            "amount_max_5m": max(amounts),
-            "risky_category_count_5m": sum(c in RISKY_CATEGORIES for *_, c in h),
-        }
+        row = windows.add(u, t, txn["amount"], txn["merchant_category"], txn["event_time"])
         feature_rows[u].append((t + FEATURE_LAG_S, row))
     return rows
 
