@@ -1,127 +1,120 @@
-AI Resume Analyzer Using Gemini And Python
+# fraudstream
 
+Real-time fraud detection for card transactions. Every transaction gets a fraud score in about 5 ms, based on what
+that card holder has been doing over the last 5 minutes, and the model keeps learning as fraud reports come in.
 
-INTRODUCTION
+Built with Kafka (Redpanda), Flink SQL, Feast, Redis, FastAPI, River, Streamlit and Docker.
 
-Welcome to the AI Resume Analyzer - your intelligent assistant for optimizing resumes and boosting job application success. This beginner-friendly project demonstrates how to leverage Large Language Models (LLMs) with prompt engineering techniques to automatically analyze and improve resume quality.
+[![ci](https://github.com/pavithraturlapati/Fraudstream/actions/workflows/ci.yml/badge.svg)](https://github.com/pavithraturlapati/Fraudstream/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Instead of manually reviewing and improving resumes, this system allows you to:
+## Why I built this
 
-- Get expert analysis of resume strengths and weaknesses
-- Identify skill gaps and areas for improvement
-- Receive ATS optimization suggestions for better screening results
-- Generate professional improvements with actionable feedback
-- Process multiple formats (PDF and text files)
-- Boost job readiness with data-driven recommendations
+Most fraud projects I came across were a notebook trained once on a Kaggle CSV. Real fraud detection doesn't work
+like that. A $500 purchase is normal for one person and suspicious for another, so you need to know what that person
+did a minute ago, not last night. Fraudsters also change tactics quickly, and you only find out a transaction was
+fraud days later when the customer disputes it.
 
-Perfect for beginners learning AI integration, Prompt Engineering, and building practical career development tools!
+I wanted to build the whole thing end to end: live features, a model that learns from late labels, and a decision
+that weighs what a missed fraud actually costs.
 
+## What it does
 
-WHAT THIS PROJECT DOES
+- Scores each transaction in about 5 ms.
+- Cuts expected fraud losses by around 92% compared with doing nothing, and costs 25% less than a typical
+  hand-written fraud rule.
+- Learns from every confirmed fraud case on its own. No retraining jobs, no restarts.
 
-- Reads resume content from PDF or text files automatically
-- Extracts text from PDF documents using pypdf library
-- Generates comprehensive resume analysis with structured feedback
-- Demonstrates how role-based prompting leads to expert-level analysis
-- Handles errors gracefully with comprehensive exception handling
-- Provides a clean CLI interface for easy interaction
-- Uses Google's Gemini LLM for professional resume evaluation
+![Live dashboard showing model quality improving as it learns](docs/dashboard-1.png)
 
-The tool generates three powerful analysis sections:
+![Dashboard showing recent alerts and the riskiest users right now](docs/dashboard-2.png)
 
-Key Strengths Analysis
-- Identifies standout achievements and metrics
-- Highlights relevant technical skills
-- Recognizes quantifiable impact statements
-- Perfect for understanding your competitive advantages
+## How it works
 
-Improvement Areas
-- Points out weak language and passive voice
-- Suggests stronger action verbs
-- Identifies missing context in experiences
-- Recommends technical depth enhancements
+```mermaid
+flowchart LR
+    P[Producer<br/>simulated card transactions] -->|transactions| K[(Kafka / Redpanda)]
+    P -->|fraud labels, 30 s later| K
+    K -->|transactions| F[Flink SQL<br/>5-min rolling features per user]
+    F -->|user_features| K
+    K -->|user_features| S[Push sink]
+    S --> R[(Feast online store<br/>Redis)]
+    R --> A[FastAPI /predict]
+    K -->|transactions + features + labels| T[Online trainer<br/>River]
+    T -->|model.pkl every 10 s, hot-reloaded| A
+    T -->|metrics + recent scores| D[Streamlit dashboard]
+    R --> D
+```
 
-ATS Compatibility Analysis
-- Evaluates keyword density for applicant tracking systems
-- Checks formatting compatibility
-- Suggests standard header usage
-- Provides customization strategies for specific jobs
+A producer simulates 500 card holders making about 20 purchases a second. Some cards get stolen, some get tested with
+tiny charges, and some honest customers travel or buy a new laptop, so fraud and normal spending overlap like they
+do in real life. The fraud label for each purchase shows up 30 seconds later, standing in for a chargeback.
 
-Professional Resume Rewrite
-- Generates improved version of your resume
-- Implements best practices automatically
-- Enhances action-oriented language
-- Strengthens technical descriptions
+Flink reads every transaction and works out that user's last 5 minutes: how many purchases, how much spent, the
+biggest one, and how many were in risky categories. Those features go into Feast, backed by Redis, and expire after
+10 minutes so the API never scores with stale data.
 
+When a request hits `/predict`, the API looks up the user's live features, combines them with the purchase, and
+returns a fraud score and a decision. It flags a transaction when score × amount is at least $50, so a likely fraud
+on a $3 charge doesn't use up a reviewer's time while a $1,400 one does.
 
-ARCHITECTURE AND SEQUENCE FLOW
+The trainer waits for each label, scores the transaction first so the metrics stay honest, and then learns from it.
+Every 10 seconds it saves a new model, and the API swaps it in on the next request.
 
-User -> CLI Interface -> File Reader -> Text Extraction -> Prompt Builder -> Gemini LLM API -> Response Processor -> Formatted Output
+## Results
 
-Detailed Flow:
-1. Application starts - User launches the CLI application
-2. File type detection - System identifies PDF or text format
-3. Content extraction - pypdf extracts text from PDF or reads text file
-4. Prompt construction - Structured prompt with numbered requirements
-5. API client initialization - Gemini client is created with API key
-6. System instruction setup - Model is positioned as expert resume assistant
-7. Content generation - Prompt is sent to Gemini API with temperature=1.0
-8. Response processing - API response is formatted with sections
-9. Error handling - Catches file, parsing, and API errors gracefully
-10. Output display - Complete analysis with improved resume printed to console
+Everything below was measured on my laptop with the whole pipeline running in Docker.
 
+| What | Result | How |
+|---|---|---|
+| API latency (p50 / p95 / p99) | 5.1 / 6.6 / 7.4 ms | 300 requests from inside the API container (`api/bench.py`) |
+| ROC AUC with vs without the streaming features | 0.977 vs 0.839 | Replay of the simulator, 3 seeds, 1 hour each |
+| Expected cost per 1,000 transactions | $810, vs $1,082 for a rule and $9,674 for no checks | Same replay. A missed fraud costs its amount, each review costs $10 |
+| Flink output vs my Python version of the features | 32 of 32 rows match | `experiments/flink_parity.py` against the running Flink job |
 
-PROMPT ENGINEERING USED
+### Were the streaming features worth it?
 
-Role-Based System Instructions
+That was the question I most wanted answered, because Flink and Feast add a lot of moving parts. So I replayed the
+same simulated stream through three approaches and tuned each decision rule on the first half of the data, then
+measured on the second half. Full output is in [docs/ablation.md](docs/ablation.md).
 
-system_instructions = "You are an expert resume writing assistant. Please analyze the following resume:"
+| Approach | ROC AUC | Flags when | Fraud $ caught | Cost per 1,000 txns |
+|---|---|---|---|---|
+| Hand-written rule | 0.804 | amount ≥ $200 in a risky category or country | 93% | $1,082 |
+| Model, purchase details only | 0.839 | score × amount ≥ $30 | 91% | $1,486 |
+| Model + streaming features, fixed threshold | 0.977 | score ≥ 0.15 | 92% | $1,390 |
+| Model + streaming features (what's deployed) | 0.977 | score × amount ≥ $50 | 95% | $810 |
 
-This positions the AI as a domain expert, ensures professional tone and vocabulary, improves analysis depth and quality, and provides consistent perspective across analyses.
+Two things surprised me. Without the 5-minute features, the model barely beat a simple rule. And even with a strong
+model, a plain probability threshold cost more than the rule, because it kept flagging tiny card-testing charges.
+Switching to score × amount fixed that.
 
-Structured Prompting with Numbered Requirements
+## Design choices
 
-user_prompt = f"""
-    Improve the following resume professionally.
-    Also provide:
-    1. Key strengths and skills highlighted in the resume.
-    2. Areas for improvement in terms of content, structure, and formatting.
-    3. ATS compatibility analysis and suggestions.
+| Choice | Reason |
+|---|---|
+| Flink `OVER` window, one row per transaction | The very next purchase already sees updated features |
+| Feast push source | Feature definitions live in one place for both serving and training |
+| Online learning with River | The model adapts within minutes and handles late labels naturally |
+| One `build_features()` shared by the API and the trainer | Training and serving can't drift apart |
+| Trainer snapshots features at purchase time, with the same delay and TTL as the API | It learns from exactly what the API would have seen |
+| Kafka offsets committed only after the write succeeds | A crash replays data instead of losing it |
 
-    Resume content:
-    {content}
-    """
+## Project layout
 
-Context Injection Pattern
-Dynamically embeds resume content into the prompt template for reusability and maintainability.
+```
+├── docker-compose.yml      # Kafka, Redis, Flink; --profile app adds the Python services
+├── producer/               # simulated transactions and delayed fraud labels
+├── flink/sql/features.sql  # 5-minute per-user features
+├── feature_repo/           # Feast definitions and the Kafka → Feast sink
+├── api/                    # scoring API, shared feature code, latency benchmark
+├── trainer/                # online learning from the label stream
+├── dashboard/              # Streamlit dashboard
+├── experiments/            # feature ablation and Flink parity check
+├── tests/                  # unit tests, run in CI with ruff
+└── docs/                   # ablation results and screenshots
+```
 
-Temperature Control
-Uses higher temperature (1.0) for more creative improvements and diverse phrasings.
+## License
 
-
-LEARNING OUTCOMES
-
-After completing this project, you will understand:
-- How to integrate Gemini LLM APIs using Python
-- How role-based system instructions influence AI behavior
-- How to implement structured prompt design for organized outputs
-- How to handle PDF parsing with pypdf library
-- How to process multi-format file input (PDF and text)
-- How to implement robust error handling for file operations
-- How to structure modular, maintainable code
-- How to manage API keys securely with environment variables
-- Context injection techniques for dynamic prompts
-
-
-FUTURE ENHANCEMENTS
-
-- Web Interface with Streamlit
-- Advanced Analytics
-- Job Matching Features
-- Multi-Format Support
-- Batch Processing
-- Output Management
-- Multi-Language Support
-- Career Development Tools
-- Enterprise Features
-- Multiple Resume Format Generation
+MIT. See [LICENSE](LICENSE).
