@@ -13,7 +13,7 @@ Built with **Kafka (Redpanda) · Flink SQL · Feast · Redis · FastAPI · River
 
 ![Dashboard: outcomes of the last 500 scored transactions, latest alerts marked real fraud or false alarm, and the most active risky users from Feast](docs/dashboard-2.png)
 
-*The live Streamlit dashboard (a later run, continuing from the saved model). Top: KPI tiles, model quality as it learns, fraud rate over time. Bottom: caught / missed / false alarms for the last 500 transactions, the latest alerts with their fraud scores, and the riskiest users read live from Feast.*
+*The live Streamlit dashboard, running fully in Docker (`docker compose --profile app up`) with a fresh model after ~30 minutes of online learning. Top: KPI tiles, model quality as it learns, fraud rate over time. Bottom: caught / missed / false alarms for the last 500 transactions, the latest alerts with their fraud scores, and the riskiest users read live from Feast.*
 
 | Result | Value |
 |---|---|
