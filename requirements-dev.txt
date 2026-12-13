@@ -1,0 +1,5 @@
+# Lightweight set for linting, unit tests and the offline experiment (no Kafka/Feast needed).
+river==0.27.0
+numpy==2.4.6
+pytest==8.4.2
+ruff==0.14.3

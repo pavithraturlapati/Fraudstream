@@ -1,9 +1,12 @@
-# Python 3.11 (see README)
-confluent-kafka>=2.5
+# Runtime dependencies, Python 3.11. Versions tested together.
+confluent-kafka==2.16.2
 feast[redis]==0.68.0
 river==0.27.0
-fastapi
-uvicorn
-requests
-streamlit>=1.40
-plotly
+fastapi==0.165.0
+uvicorn==0.55.0
+requests==2.34.2
+pandas==2.3.3
+pyarrow==26.0.1
+numpy==2.4.6
+streamlit==1.68.0
+plotly==7.2.0
