@@ -21,7 +21,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from confluent_kafka import Consumer, Producer
+from confluent_kafka import Consumer, Producer, TopicPartition
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reference_window import UserWindows  # noqa: E402
@@ -56,15 +56,7 @@ def to_seconds(event_time: str) -> float:
 
 
 def main():
-    consumer = Consumer({
-        "bootstrap.servers": BOOTSTRAP,
-        "group.id": f"flink-parity-{uuid.uuid4()}",
-        "auto.offset.reset": "latest",
-    })
-    consumer.subscribe(["user_features"])
-    while not consumer.assignment():                   # wait until positioned at the end
-        consumer.poll(0.5)
-
+    start_ms = int(time.time() * 1000)
     producer = Producer({"bootstrap.servers": BOOTSTRAP})
     reference, ref_windows = {}, UserWindows()
     events = schedule()
@@ -84,6 +76,17 @@ def main():
     producer.flush(10)
 
     print(f"waiting up to {WAIT_AFTER_LAST_S} s for Flink output ...")
+    # Read user_features from the moment the test started. Assigning by timestamp
+    # (rather than joining a consumer group before sending) avoids being dropped
+    # from the group while idle during the ~7-minute send phase.
+    consumer = Consumer({
+        "bootstrap.servers": BOOTSTRAP,
+        "group.id": f"flink-parity-{uuid.uuid4()}",
+        "enable.auto.commit": False,
+    })
+    partitions = consumer.list_topics("user_features", timeout=10).topics["user_features"].partitions
+    consumer.assign(consumer.offsets_for_times(
+        [TopicPartition("user_features", p, start_ms) for p in partitions], timeout=10))
     flink, deadline = {}, time.time() + WAIT_AFTER_LAST_S
     while len(flink) < len(reference) and time.time() < deadline:
         msg = consumer.poll(0.5)
@@ -110,6 +113,7 @@ def main():
     missing = len(reference) - len(flink)
     expired = sum(1 for r in reference.values() if r["user_id"] == 900003 and r["txn_count_5m"] == 1)
     ok = not mismatches and missing == 0
+    verdict = "MATCH" if ok else ("VALUE MISMATCH" if mismatches else f"INCOMPLETE ({missing} rows not received)")
     lines = [
         "# Flink parity check",
         "",
@@ -125,7 +129,7 @@ def main():
         "| --- | --- |",
         *[f"| `{f}` | {max_diff[f]:.2e} |" for f in fields],
         "",
-        f"Result: **{'MATCH' if ok else 'MISMATCH'}**",
+        f"Result: **{verdict}**",
         "",
     ]
     out = ROOT / "docs" / "flink_parity.md"
