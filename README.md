@@ -63,7 +63,8 @@ Every 10 seconds it saves a new model, and the API swaps it in on the next reque
 
 ## Results
 
-Everything below was measured on my laptop with the whole pipeline running in Docker.
+Latency and the parity check come from the full pipeline running in Docker on my laptop; AUC and cost come from an
+offline replay of the same simulator.
 
 | What | Result | How |
 |---|---|---|
@@ -89,6 +90,9 @@ Two things surprised me. Without the 5-minute features, the model barely beat a 
 model, a plain probability threshold cost more than the rule, because it kept flagging tiny card-testing charges.
 Switching to score × amount fixed that.
 
+The gap depends on my simulator, where a stolen card keeps committing fraud for a while; on less bursty data it would
+be smaller.
+
 ## Design choices
 
 | Choice | Reason |
@@ -97,7 +101,7 @@ Switching to score × amount fixed that.
 | Feast push source | Feature definitions live in one place for both serving and training |
 | Online learning with River | The model adapts within minutes and handles late labels naturally |
 | One `build_features()` shared by the API and the trainer | Training and serving can't drift apart |
-| Trainer snapshots features at purchase time, with the same delay and TTL as the API | It learns from exactly what the API would have seen |
+| Trainer snapshots features at purchase time, with the same delay and TTL as the API | It learns from what the API would have seen, up to sub-second timing differences |
 | Kafka offsets committed only after the write succeeds | A crash replays data instead of losing it |
 
 ## Project layout
