@@ -6,6 +6,9 @@ fraud label arrives**.
 
 Built with **Kafka (Redpanda) · Flink SQL · Feast · Redis · FastAPI · River · Streamlit · Docker**.
 
+[![ci](https://github.com/pavithraturlapati/Fraudstream/actions/workflows/ci.yml/badge.svg)](https://github.com/pavithraturlapati/Fraudstream/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 ![Live dashboard: KPI tiles and charts of model AUC, precision and recall improving as the model learns](docs/dashboard-1.png)
 
 ![Dashboard: outcomes of the last 500 scored transactions, latest alerts marked real fraud or false alarm, and the most active risky users from Feast](docs/dashboard-2.png)
@@ -15,8 +18,9 @@ Built with **Kafka (Redpanda) · Flink SQL · Feast · Redis · FastAPI · River
 | Result | Value |
 |---|---|
 | Prediction latency (feature lookup + model), p50 / p95 / p99 | **7.0 / 11.8 / 13.6 ms** |
-| Model rolling ROC AUC after ~1 hour of online learning (68,883 labels) | **0.97** |
-| Recall / precision at threshold 0.5 | **0.80 / 0.29** |
+| Model rolling ROC AUC after ~1 hour of live online learning (68,883 labels) | **0.97** |
+| ROC AUC with vs without the streaming features (offline replay, 3 seeds) | **0.977 vs 0.839** |
+| Expected cost per 1,000 transactions vs a hand-written rule | **$810 vs $1,082** ([details](#do-the-streaming-features-help)) |
 | Stream rate | ~20 transactions/s + 20 labels/s, sustained |
 | Fraud rate in the stream | ~2% |
 
@@ -28,13 +32,15 @@ Built with **Kafka (Redpanda) · Flink SQL · Feast · Redis · FastAPI · River
 2. [How one transaction flows through the system](#how-one-transaction-flows-through-the-system)
 3. [Architecture](#architecture)
 4. [Components in detail](#components-in-detail)
-5. [Results and how they were measured](#results-and-how-they-were-measured)
+5. [Results and how they were measured](#results-and-how-they-were-measured), including the [feature ablation](#do-the-streaming-features-help)
 6. [Run it yourself](#run-it-yourself)
 7. [Configuration](#configuration)
 8. [Design decisions and trade-offs](#design-decisions-and-trade-offs)
 9. [Limitations](#limitations)
 10. [Project structure](#project-structure)
 11. [Troubleshooting](#troubleshooting)
+12. [Tests and CI](#tests-and-ci)
+13. [License](#license)
 
 ---
 
@@ -60,7 +66,7 @@ another. Two things make this hard:
 | t = 0 | User 233 spends $1,450 on electronics in Nigeria. The event is written to Kafka topic `transactions`, keyed by `user_id` | `producer/` |
 | t ≈ 0–5 s | Flink adds it to user 233's 5-minute window and emits updated features (count, sum, average, max, risky-category count) to topic `user_features` | `flink/` |
 | t ≈ 1 s later | The push sink writes user 233's newest feature row into Redis through Feast | `feature_repo/push_sink.py` |
-| on request | `POST /predict` fetches user 233's live features from Redis (~3 ms), combines them with the transaction, and the model returns a fraud probability (~0.5 ms) | `api/` |
+| on request | `POST /predict` fetches user 233's live features from Redis (~3 ms), combines them with the transaction, the model returns a fraud score (~0.5 ms), and the transaction is flagged if score × amount ≥ $50 | `api/` |
 | t = 30 s | The label ("was it fraud?") arrives on topic `labels`. The trainer scores the transaction with the current model (to measure accuracy honestly), then learns from it | `trainer/` |
 | every 10 s | The trainer saves a new `model.pkl`. The API notices the file changed and loads it on its next request, with no restart | `trainer/`, `api/` |
 | every 5 s | The dashboard refreshes with new metrics, alerts and the riskiest users | `dashboard/` |
@@ -84,8 +90,8 @@ flowchart LR
     R --> D
 ```
 
-Everything stateful (Kafka, Redis, Flink) runs in Docker. The Python services (producer, sink, API, trainer,
-dashboard) run in a Python 3.11 virtual environment and talk to the containers over mapped ports.
+Everything runs in Docker Compose: `docker compose --profile app up` starts the infrastructure and the five Python
+services. For development, the Python services can instead run on the host against the same containers.
 
 ---
 
@@ -170,7 +176,8 @@ Output example (one row per transaction):
 
 ### 4. Prediction API (`api/app.py`, `api/model.py`)
 
-`POST /predict` with a transaction returns a fraud probability, the features used and a latency breakdown.
+`POST /predict` with a transaction returns a fraud score, the expected loss, a decision, the features used and a
+latency breakdown.
 
 Request:
 
@@ -178,24 +185,27 @@ Request:
 {"user_id": 233, "amount": 1450, "merchant_category": "electronics", "country": "NG"}
 ```
 
-Response (real output after ~1 hour of learning):
+Example response (values vary with the model's training history):
 
 ```json
 {
   "user_id": 233,
-  "fraud_probability": 0.7764,
+  "fraud_probability": 0.7356,
+  "expected_loss_usd": 1066.62,
   "is_fraud": true,
+  "decision_rule": "fraud_probability x amount >= $50",
   "model_trained": true,
   "features": {
-    "log_amount": 7.28, "is_risky_category": 1, "is_foreign_country": 1,
-    "txn_count_5m": 7, "log_amount_sum_5m": 7.08, "log_amount_max_5m": 6.90,
-    "risky_category_count_5m": 5, "amount_vs_avg_5m": 8.48
+    "log_amount": 7.28, "is_risky_category": 1.0, "is_outside_core_markets": 1.0,
+    "txn_count_5m": 7.0, "log_amount_sum_5m": 7.08, "log_amount_max_5m": 6.90,
+    "risky_category_count_5m": 5.0, "amount_vs_avg_5m": 8.48
   },
-  "latency_ms": {"feature_lookup": 31.0, "model": 0.52, "total": 31.52}
+  "latency_ms": {"feature_lookup": 22.19, "model": 0.1, "total": 22.29}
 }
 ```
 
-This request came after the API had been idle for 40 minutes, so the Redis connection had to wake up; warm requests take ~7 ms (see Results). The same user buying $12 of groceries in the US scored **0.0016**.
+The same user buying $12 of groceries in the US scores near zero (0.005, expected loss $0.06) and is not flagged.
+Single requests after the API has been idle include connection warm-up; warm requests take ~7 ms (see Results).
 
 **Model input features** (built by one shared function, `build_features()`, used by both the API and the trainer):
 
@@ -203,7 +213,7 @@ This request came after the API had been idle for 40 minutes, so the Redis conne
 |---|---|---|
 | `log_amount` | request | Size of this purchase (log-scaled) |
 | `is_risky_category` | request | Online, electronics or travel |
-| `is_foreign_country` | request | Outside the user's usual countries |
+| `is_outside_core_markets` | request | Country outside a fixed set of core markets (US, CA, GB, DE); a global flag, not a per-user home-country check |
 | `txn_count_5m` | Feast | Transactions in the last 5 minutes |
 | `log_amount_sum_5m` | Feast | Spending in the last 5 minutes |
 | `log_amount_max_5m` | Feast | Largest purchase in the last 5 minutes |
@@ -211,15 +221,16 @@ This request came after the API had been idle for 40 minutes, so the Redis conne
 | `amount_vs_avg_5m` | both | This amount relative to the user's recent average |
 
 Details: the feature store and model load once at startup; each request checks the model file's timestamp and
-hot-reloads a new version; Pydantic rejects malformed requests; an untrained model (which always says 0.5) returns
-`"is_fraud": null` instead of a decision.
+hot-reloads a new version; Pydantic rejects malformed requests; `model_trained` reflects whether the loaded model
+has learned from any example (an untrained model scores everything 0.5), and only then is a decision returned.
 
 ### 5. Online trainer (`trainer/trainer.py`)
 
 Consumes all three topics and learns from every label as it arrives.
 
-1. **On a transaction:** store it together with a snapshot of the user's current features, exactly what the API
-   would have seen at that moment.
+1. **On a transaction:** store it with a snapshot of the features the online store would serve at that moment:
+   the newest Flink row that is at least 1 s old (the push sink's batch interval) and younger than the 10-minute
+   Feast ttl. This mirrors serving closely; the remaining difference is sub-second timing of individual pushes.
 2. **On its label (30 s later):** look up the stored transaction and snapshot, build features, score them with the
    current model, update the metrics, then call `learn_one`.
 3. **Every 10 s:** save `models/model.pkl` (atomic write), append metrics to `models/metrics.jsonl`, and write the
@@ -231,6 +242,7 @@ Consumes all three topics and learns from every label as it arrives.
 | Point-in-time feature snapshots | Training on features from after the transaction would leak future information |
 | Progressive validation (score before learn) | Every metric is measured on data the model has not trained on |
 | Fraud examples weighted ×10 | Fraud is ~2% of data; weighting raises recall at the cost of precision |
+| Same decision rule as the API (`decide()`) | Precision and recall on the dashboard describe the decisions actually made |
 | Rolling AUC over the last 2,000 labels | Shows current quality rather than an all-time average |
 
 ### 6. Dashboard (`dashboard/app.py`)
@@ -257,28 +269,73 @@ All numbers come from one laptop (Windows, Docker Desktop with WSL 2) running th
 | API latency p50 / p95 / p99 | 7.0 / 11.8 / 13.6 ms | `api/bench.py`: 300 sequential requests over one HTTP connection, random users and amounts |
 | Mean latency | 14.4 ms | Higher than p99 because a few requests (connection warm-up) were very slow; this is why percentiles are reported |
 | Rolling ROC AUC | 0.97 | Progressive validation over the last 2,000 labels, after 68,883 labels (~1 hour) |
-| Recall / precision | 0.80 / 0.29 | Cumulative since the trainer started, threshold 0.5 |
+| Recall / precision (live) | 0.80 / 0.29 | Cumulative since the trainer started, using the earlier fixed 0.5 threshold |
 
-**Reading precision 0.29:** about 7 in 10 alerts are false alarms. That is the cost of catching 80% of fraud with a
-×10 fraud weight. Raising `THRESHOLD` or lowering `FRAUD_WEIGHT` trades recall for precision; the dashboard shows the
-effect live.
+### Do the streaming features help?
+
+The live metrics come from data the project's own generator produces, so they cannot show on their own that the
+Flink/Feast features are worth the infrastructure. `experiments/feature_ablation.py` answers that offline: it replays
+the same simulator (fixed seeds) through three scorers under live-system conditions (5-minute event-time windows,
+6 s feature visibility lag, 10-minute ttl, 30 s label delay, score-before-learn), tunes each decision rule on the first
+half of the stream by minimising expected cost, and reports the second half. Full output: [docs/ablation.md](docs/ablation.md).
+
+| Scorer | ROC AUC | Decision (median of tuned values) | Precision | Recall (count) | Fraud $ caught | Expected cost per 1,000 txns |
+| --- | --- | --- | --- | --- | --- | --- |
+| Rule: amount, if risky category or outside core markets | 0.804 ± 0.011 | flag amount ≥ $200 | 0.25 ± 0.04 | 0.60 ± 0.02 | 0.93 ± 0.01 | $1,082 ± 220 |
+| Model, transaction fields only | 0.839 ± 0.015 | p ≥ 0.25 | 0.13 ± 0.03 | 0.63 ± 0.01 | 0.78 ± 0.01 | $2,970 ± 438 |
+| Model, transaction fields only | 0.839 ± 0.015 | p × amount ≥ $30 | 0.16 ± 0.04 | 0.61 ± 0.03 | 0.91 ± 0.01 | $1,486 ± 129 |
+| Model + streaming features | 0.977 ± 0.001 | p ≥ 0.15 | 0.22 ± 0.01 | 0.90 ± 0.03 | 0.92 ± 0.03 | $1,390 ± 33 |
+| **Model + streaming features (deployed)** | 0.977 ± 0.001 | **p × amount ≥ $50** | 0.31 ± 0.01 | 0.65 ± 0.02 | 0.95 ± 0.01 | $810 ± 67 |
+
+What this shows:
+
+- **The streaming features carry the signal.** The same online model goes from 0.839 to 0.977 ROC AUC when the
+  5-minute per-user features are added. Transaction fields alone barely beat a hand-written rule (0.804).
+- **A good score is not enough; the decision rule matters.** With a fixed probability threshold, even the streaming
+  model costs more than the simple rule ($1,390 vs $1,082 per 1,000 transactions) because it spends reviews on
+  small card-testing charges. Flagging on expected loss (score × amount) fixes that: $810, the lowest of all, while
+  catching 95% of fraud dollars. Count-based recall drops to 0.65 because small frauds are deliberately let through.
+
+### Choosing the decision rule
+
+The API flags a transaction when **fraud score × amount ≥ $50** (`DECISION_LOSS_USD` in `api/model.py`). The cost
+model behind it: a missed fraud costs the transaction amount, and every flag costs a $10 review. The $50 cut-off is
+higher than $10 because the score is not a calibrated probability: fraud is up-weighted ×10 in training, which
+inflates scores. The value was tuned on held-out data in the ablation and should be re-tuned if the review cost or
+the class weight changes.
 
 ---
 
 ## Run it yourself
 
-### Prerequisites
+### Option A: everything in Docker (any OS, one command)
 
-- Windows 10/11 with WSL 2, or macOS/Linux
-- Docker Desktop (about 2 GB of images: Redpanda, Redis, Flink)
-- Python 3.11 (newer versions are not yet supported by all dependencies)
-- ~4 GB free RAM
+Requires Docker Desktop (or Docker Engine with Compose v2) and ~6 GB free RAM.
 
-### First-time setup (Windows PowerShell)
+```bash
+git clone https://github.com/pavithraturlapati/Fraudstream.git
+cd Fraudstream
+docker compose --profile app up -d --build
+```
+
+The first build takes a few minutes (Flink and Python images). Compose then starts, in order: Redpanda, the topic
+setup, Redis, Feast registration, the Flink cluster (which submits the feature job itself), and the five Python
+services: producer, Feast sink, API, trainer and dashboard. Open http://localhost:8501 and give the trainer 1–2
+minutes before the first metrics appear; quality keeps improving for about 30–60 minutes.
+
+Logs for one service: `docker compose logs -f trainer`. Stop: `docker compose --profile app stop`.
+Remove everything, including the Feast registry volume: `docker compose --profile app down -v`.
+
+### Option B: Python services on the host (for development)
+
+Infrastructure runs in Docker, and the Python services run in a local Python 3.11 environment so code changes take
+effect on restart without rebuilding images.
+
+**First-time setup (Windows PowerShell):**
 
 ```powershell
-git clone https://github.com/pavithraturlapati/Realtime_Fraud_ML.git
-cd Realtime_Fraud_ML
+git clone https://github.com/pavithraturlapati/Fraudstream.git
+cd Fraudstream
 
 # Python 3.11 environment (uv downloads Python 3.11 if you don't have it)
 python -m pip install uv
@@ -287,9 +344,8 @@ python -m uv venv $HOME\venvs\fraud311 --python 3.11
 python -m ensurepip --upgrade
 python -m pip install -r requirements.txt
 
-# Containers and topics
+# Infrastructure: Redpanda, topics, Redis, Flink (the feature job is submitted automatically)
 docker compose up -d --build
-docker exec redpanda rpk topic create transactions labels user_features -p 3
 
 # Register the features with Feast (needs Redis running)
 cd feature_repo
@@ -298,29 +354,22 @@ feast apply
 cd ..
 ```
 
-On macOS/Linux, activate with `source ~/venvs/fraud311/bin/activate` and start each service in its own terminal
-(see "Start manually" below).
+**Start (Windows):** `.\start.ps1` starts the containers, waits until the Flink feature job is running, and opens
+five terminal tabs: producer, Feast sink, API, trainer and dashboard.
 
-### Start everything
+**Start manually (any OS)**, after `docker compose up -d`, one terminal each:
 
-```powershell
-.\start.ps1
-```
+| Folder | Command |
+|---|---|
+| repo root | `python producer/producer.py` |
+| `feature_repo` | `python push_sink.py` |
+| `api` | `uvicorn app:app --port 8000` |
+| `trainer` | `python trainer.py` |
+| `dashboard` | `streamlit run app.py` |
 
-The script starts the containers, submits the Flink job if it is not already running, and opens five windows:
-producer, Feast sink, API, trainer and dashboard. Give the trainer 1–2 minutes before the first metrics appear;
-quality keeps improving for about 30–60 minutes.
+On macOS/Linux, activate the environment with `source ~/venvs/fraud311/bin/activate`.
 
-### Start manually (any OS)
-
-| Terminal | Folder | Command |
-|---|---|---|
-| 1 | repo root | `docker compose up -d` then `docker exec -it flink-jobmanager ./bin/sql-client.sh -f /opt/sql/features.sql` |
-| 2 | repo root | `python producer/producer.py` |
-| 3 | `feature_repo` | `python push_sink.py` |
-| 4 | `api` | `uvicorn app:app --port 8000` |
-| 5 | `trainer` | `python trainer.py` |
-| 6 | `dashboard` | `streamlit run app.py` |
+**Stop:** Ctrl+C in each service terminal, then `docker compose stop`.
 
 ### Check it is working
 
@@ -331,12 +380,10 @@ quality keeps improving for about 30–60 minutes.
 | http://localhost:8081 | Flink job `user-features-5m` in RUNNING state |
 | http://localhost:8080 | Kafka topics with messages arriving |
 
-Measure latency: `cd api` then `python bench.py`.
+Measure latency from the host: `python api/bench.py` (set `API_URL` to target another address).
 
-### Stop
-
-Press Ctrl+C in each service window, then run `docker compose stop`. The trained model and metrics stay in
-`models/`; the Flink job must be resubmitted after a restart (`start.ps1` does this).
+The trained model and metrics persist in `models/`. Flink keeps no checkpoints, so the feature job restarts from the
+latest Kafka offset whenever the JobManager restarts; the JobManager resubmits it automatically.
 
 ---
 
@@ -352,7 +399,8 @@ Press Ctrl+C in each service window, then run `docker compose stop`. The trained
 | `ttl` | `feature_repo/features.py` | 10 minutes | Age after which features are served empty |
 | `BATCH_SECONDS` | `push_sink.py` | 1 s | How often features are pushed to Redis |
 | `FRAUD_WEIGHT` | `trainer.py` | 10 | Weight of each fraud example in training |
-| `THRESHOLD` | `trainer.py`, `app.py`, dashboard | 0.5 | Probability above which a transaction is flagged |
+| `DECISION_LOSS_USD` | `api/model.py` (used by API, trainer, dashboard) | $50 | Flag when score × amount reaches this |
+| `FEATURE_TTL_S` | `api/model.py` | 600 s | Must match the Feast ttl; used by the trainer to mirror serving |
 | `SAVE_EVERY_S` | `trainer.py` | 10 s | How often a new model is published |
 
 ---
@@ -368,7 +416,8 @@ Press Ctrl+C in each service window, then run `docker compose stop`. The trained
 | Snapshot features at transaction time | Use features when the label arrives | Avoids data leakage from the future |
 | Commit Kafka offsets after the write | Auto-commit | At-least-once: a crash replays data rather than losing it |
 | Atomic file swap for the model | Writing `model.pkl` in place | The API never reads a half-written model; retries handle Windows file locks |
-| Recall-leaning class weight | Unweighted training | A missed fraud costs the full amount; a false alarm costs a quick verification |
+| Recall-leaning class weight | Unweighted training | Fraud is ~2% of labels; without weighting the model rarely flags anything |
+| Expected-loss decision (score × amount) | Fixed probability threshold | Lowest expected cost in the ablation; reviews go to transactions where a miss is expensive |
 
 ---
 
@@ -378,15 +427,19 @@ Press Ctrl+C in each service window, then run `docker compose stop`. The trained
 - **Single machine.** One Kafka broker, one Flink TaskManager, local Redis. No replication or high availability.
 - **No Flink checkpoints.** The feature job restarts from the latest offset after a restart instead of resuming state.
 - **Simple model.** Online logistic regression; tree-based or ensemble online models would likely do better.
+- **Uncalibrated scores.** Class weighting inflates scores, so the decision cut-off is tuned empirically rather than
+  derived from the review cost.
+- **`is_outside_core_markets` is global.** It uses a fixed country list, not each user's own history.
 - **Precision/recall are cumulative** since the trainer started, so they move slowly; AUC is rolling.
-- **Startup script is Windows-only.** Other platforms use the manual steps above.
+- **Single-host Compose deployment.** Everything runs on one Docker host; there are no resource limits, health-based
+  restarts beyond `restart: unless-stopped`, or secrets management.
 
 ### Possible extensions
 
 - Concept-drift detection (River ADWIN) with alerts when fraud patterns shift
 - Flink checkpoints to durable storage for exactly-once recovery
 - Point-in-time training sets from the offline store via `get_historical_features`
-- Containerise the Python services so `docker compose up` starts everything, then deploy to Kubernetes
+- Kubernetes manifests (or a Helm chart) with the Flink Kubernetes Operator
 
 ---
 
@@ -394,13 +447,22 @@ Press Ctrl+C in each service window, then run `docker compose stop`. The trained
 
 ```
 .
-├── docker-compose.yml        # Redpanda, Redpanda Console, Redis, Flink JobManager + TaskManager
-├── start.ps1                 # one-command start (Windows)
-├── requirements.txt          # Python 3.11 dependencies
+├── docker-compose.yml        # infrastructure; `--profile app` adds the five Python services
+├── docker/
+│   └── app.Dockerfile        # one image for all Python services
+├── .dockerignore
+├── .gitattributes            # keeps shell scripts LF for Linux containers
+├── start.ps1                 # Windows start for Option B (services on the host)
+├── requirements.txt          # runtime dependencies (Python 3.11, pinned)
+├── requirements-dev.txt      # lint, tests and the offline experiment
+├── ruff.toml
+├── LICENSE                   # MIT
+├── .github/workflows/ci.yml  # ruff + pytest on every push
 ├── producer/
 │   └── producer.py           # simulated transactions + delayed labels
 ├── flink/
-│   ├── Dockerfile            # Flink 1.20 + Kafka SQL connector
+│   ├── Dockerfile            # Flink 1.20 + Kafka SQL connector + curl
+│   ├── start-jobmanager.sh   # starts the JobManager and submits the feature job once
 │   └── sql/features.sql      # 5-minute per-user features
 ├── feature_repo/
 │   ├── feature_store.yaml    # Feast config (Redis online store)
@@ -411,13 +473,19 @@ Press Ctrl+C in each service window, then run `docker compose stop`. The trained
 │   └── .feastignore
 ├── api/
 │   ├── app.py                # FastAPI /predict + /health
-│   ├── model.py              # model, shared feature recipe, atomic save/load
+│   ├── model.py              # model, shared feature recipe, ttl, decision rule, atomic save/load
 │   └── bench.py              # latency benchmark
 ├── trainer/
 │   └── trainer.py            # online learning from the label stream
 ├── dashboard/
 │   └── app.py                # Streamlit live dashboard
+├── experiments/
+│   └── feature_ablation.py   # offline replay: rule vs txn-only vs streaming features
+├── tests/
+│   ├── test_model.py         # feature recipe, ttl, decision rule, save/load
+│   └── test_producer.py      # event schema and fraud rate
 └── docs/
+    ├── ablation.md           # generated by experiments/feature_ablation.py
     ├── dashboard-1.png       # dashboard: KPIs and charts
     └── dashboard-2.png       # dashboard: alerts and risky users
 ```
@@ -432,12 +500,35 @@ Generated at runtime and not committed: `models/` (model, metrics, recent scores
 | Symptom | Fix |
 |---|---|
 | `no configuration file provided` | Run `docker compose` from the repo root |
+| A Compose service keeps restarting | `docker compose logs <service> --tail 50`; most often Kafka or Redis was not ready yet and it recovers on its own |
 | http://localhost:8081 refuses to connect | Flink is still starting or building; wait, or check `docker compose logs jobmanager --tail 30` |
+| Ports 8000 or 8501 already in use | Option A and Option B are running at the same time; stop one of them |
 | Dashboard says "No new metrics" | The trainer stopped; restart `python trainer.py` (it reloads the saved model) |
-| API returns `fraud_probability: 0.5` | The trainer has not saved a model yet; wait 1–2 minutes |
+| API returns `fraud_probability: 0.5` and `"is_fraud": null` | The trainer has not saved a model yet; wait 1–2 minutes |
 | Every feature is `NaN` for a user | No transactions from that user in the last 10 minutes (TTL), or the push sink is not running |
 | `feast apply` fails to connect | Redis is not running; `docker compose up -d` first |
 | PowerShell: "running scripts is disabled" | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
+
+---
+
+## Tests and CI
+
+Unit tests cover the shared feature recipe (missing, NaN and zero-average inputs, feature order), the ttl logic, the
+decision rule, untrained-model detection, model save/load, and the producer's event schema. GitHub Actions runs
+`ruff check` and `pytest` on every push using the lightweight `requirements-dev.txt` (no Kafka or Feast needed).
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+pytest -q
+python experiments/feature_ablation.py   # ~15 s, rewrites docs/ablation.md
+```
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ---
 
@@ -449,6 +540,7 @@ Generated at runtime and not committed: `models/` (model, metrics, recent scores
 | Stream processing | Apache Flink SQL + Kafka connector | 1.20.0, connector 3.3.0-1.20 |
 | Feature store | Feast with Redis online store | Feast 0.68.0, Redis 7 |
 | Online ML | River | 0.27.0 |
-| Serving | FastAPI + uvicorn | latest |
-| Dashboard | Streamlit + Plotly | Streamlit ≥ 1.40 |
+| Serving | FastAPI + uvicorn | 0.165.0, 0.55.0 |
+| Dashboard | Streamlit + Plotly | 1.68.0, 7.2.0 |
+| Testing | pytest, ruff, GitHub Actions | 8.4.2, 0.14.3 |
 | Runtime | Docker Desktop, Python | Python 3.11 |
